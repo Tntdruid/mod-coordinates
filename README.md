@@ -33,8 +33,9 @@ inside instances, the same numbers a client with the patch shows, so addons can 
    `Stable/enUS/DBFilesClient` folder (any locale works; only numbers are read) to a folder on the server.
 2. Set `Coordinates.DungeonMapDir` to that folder. The worldserver log says how many floors were loaded.
 
-The floor comes from the building part (WMO group) at the position, which needs vmaps. Where that is unknown
-the floor is guessed from the floors' outlines; `.coords` says which.
+The floor comes from the building part (WMO group) at the position, which needs vmaps and a player near
+it: the module never loads grids itself. Elsewhere the floor is guessed from the floors' outlines; `.coords`
+says which. A boss's floor found this way is kept until the server restarts.
 
 ## Commands
 

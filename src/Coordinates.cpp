@@ -60,7 +60,8 @@ namespace
     constexpr char const* ADDON_PREFIX = "AQCOORD";
     constexpr uint32 PROTOCOL_VERSION = 2;
     constexpr uint32 MAX_INTERVAL = 10000;
-    constexpr char const* STREAM_KEY = "CoordinatesStream";
+    // Built once: CustomData is looked up for every player on every update, 500 playerbots included.
+    std::string const STREAM_KEY = "CoordinatesStream";
     // A client chat message holds 255 bytes; keep the prefix, tab and terminator inside that.
     constexpr size_t MAX_ADDON_MESSAGE = 250;
 
@@ -352,18 +353,13 @@ namespace
             sDungeonMaps.floorById.size(), sDungeonMaps.floors.size(), sDungeonMaps.singleLevel.size());
     }
 
-    // The floor whose building part (WMO group) holds the position, from DungeonMapChunk. The position's
-    // grid must be loaded; `loadGrid` loads it, which only the world thread may do (chat and commands).
-    MapBox const* FloorFromBuilding(Map* map, uint32 mapId, float x, float y, float z, bool loadGrid)
+    // The floor whose building part (WMO group) holds the position, from DungeonMapChunk. Only where the
+    // grid is already loaded (a player is near): loading one for a far boss would keep it and all its
+    // creatures in memory until the instance closes, as grids are never unloaded on their own.
+    MapBox const* FloorFromBuilding(Map* map, uint32 mapId, float x, float y, float z)
     {
-        if (!map || map->GetId() != mapId)
+        if (!map || map->GetId() != mapId || !map->IsGridLoaded(x, y))
             return nullptr;
-        if (!map->IsGridLoaded(x, y))
-        {
-            if (!loadGrid)
-                return nullptr;
-            map->LoadGrid(x, y);
-        }
 
         uint32 flags = 0;
         int32 adtId = 0;
@@ -391,7 +387,7 @@ namespace
     // Where a world position lies on the instance's map, as a client with the WDM patch shows it. The floor
     // comes from the building part at the position; when that is unknown (grid not loaded, no vmaps, a part
     // the patch does not list) it is the first floor whose outline holds the position.
-    bool InstanceMapPosition(Map* map, uint32 mapId, float x, float y, float z, bool loadGrid, MapSpot& spot)
+    bool InstanceMapPosition(Map* map, uint32 mapId, float x, float y, float z, MapSpot& spot)
     {
         auto floors = sDungeonMaps.floors.find(mapId);
         if (floors == sDungeonMaps.floors.end())
@@ -406,7 +402,7 @@ namespace
             return true;
         }
 
-        MapBox const* chosen = FloorFromBuilding(map, mapId, x, y, z, loadGrid);
+        MapBox const* chosen = FloorFromBuilding(map, mapId, x, y, z);
         spot.exact = chosen != nullptr;
         if (!chosen)
             for (MapBox const& box : floors->second)
@@ -581,9 +577,9 @@ namespace
         return FriendlyToPlayer(player, boss) ? 2 : 0;
     }
 
-    // A boss on the instance's dungeon map. Without `map` (the export) only floors found earlier in an
-    // instance are exact; the others come from the floors' outlines.
-    bool BossMapPosition(Map* map, uint32 mapId, BossSpot const& boss, bool loadGrid, MapSpot& spot)
+    // A boss on the instance's dungeon map. Its floor is exact once a player has been near it (its grid
+    // loaded) and is then kept; until then, and in the export, it comes from the floors' outlines.
+    bool BossMapPosition(Map* map, uint32 mapId, BossSpot const& boss, MapSpot& spot)
     {
         if (!boss.hasPosition || !DungeonMapsLoaded())
             return false;
@@ -597,7 +593,7 @@ namespace
             return true;
         }
 
-        if (!InstanceMapPosition(map, mapId, boss.x, boss.y, boss.z, loadGrid, spot))
+        if (!InstanceMapPosition(map, mapId, boss.x, boss.y, boss.z, spot))
             return false;
         if (spot.exact)
             sBossMapCache[key] = spot;
@@ -650,14 +646,13 @@ namespace
         uint32 areaId = 0;
         player->GetZoneAndAreaId(zoneId, areaId);
 
-        // Runs in the map's own update thread (the stream), so it never loads a grid: the player's is loaded.
         Map* map = player->GetMap();
         MapSpot spot;
         bool hasMap = false;
         std::string worldMapArea = "-";
         std::string floor = "-";
         if (map->IsDungeon() && InstanceMapPosition(map, map->GetId(), player->GetPositionX(), player->GetPositionY(),
-            player->GetPositionZ(), false, spot))
+            player->GetPositionZ(), spot))
         {
             hasMap = true;
             worldMapArea = std::to_string(spot.worldMapAreaId);
@@ -711,7 +706,7 @@ namespace
 
             // A line of its own, so addons that read BOSS up to the name keep working.
             MapSpot spot;
-            if (BossMapPosition(map, map->GetId(), boss, true, spot))
+            if (BossMapPosition(map, map->GetId(), boss, spot))
                 SendAddon(player, "BOSSMAP " + std::to_string(boss.encounterIndex) + ' ' + std::to_string(spot.worldMapAreaId) +
                     ' ' + std::to_string(spot.floor) + ' ' + Fixed(spot.x, 2) + ' ' + Fixed(spot.y, 2) + ' ' +
                     (spot.exact ? "1" : "0"));
@@ -806,7 +801,7 @@ namespace
                 if (boss.hasPosition)
                     out << ", x = " << Fixed(boss.x, 1) << ", y = " << Fixed(boss.y, 1) << ", z = " << Fixed(boss.z, 1);
                 MapSpot spot;
-                if (BossMapPosition(nullptr, mapId, boss, false, spot))
+                if (BossMapPosition(nullptr, mapId, boss, spot))
                     out << ", worldMapAreaId = " << spot.worldMapAreaId << ", floor = " << spot.floor << ", mapX = "
                         << Fixed(spot.x, 2) << ", mapY = " << Fixed(spot.y, 2) << ", exactFloor = "
                         << (spot.exact ? "true" : "false");
@@ -944,7 +939,7 @@ public:
 
         MapSpot spot;
         if (map->IsDungeon() && InstanceMapPosition(map, map->GetId(), player->GetPositionX(), player->GetPositionY(),
-            player->GetPositionZ(), true, spot))
+            player->GetPositionZ(), spot))
         {
             handler->PSendSysMessage("Dungeon map {}{}: {}, {} ({})", spot.worldMapAreaId,
                 spot.floor ? ", floor " + std::to_string(spot.floor) : "", Fixed(spot.x, 2), Fixed(spot.y, 2),
@@ -1008,7 +1003,7 @@ public:
             std::string state = bossState == 1 ? "done" : bossState == 2 ? "friendly to you" : "open";
             MapSpot spot;
             std::string onMap;
-            if (BossMapPosition(map, map->GetId(), boss, true, spot))
+            if (BossMapPosition(map, map->GetId(), boss, spot))
                 onMap = " - map " + Fixed(spot.x, 1) + ", " + Fixed(spot.y, 1) +
                     (spot.floor ? " floor " + std::to_string(spot.floor) + (spot.exact ? "" : "?") : "");
             if (boss.hasPosition)
