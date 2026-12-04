@@ -9,7 +9,8 @@ there and a guide arrow has nothing to work with. The server always knows where 
 module hands that position to the addon, along with where the bosses of the instance stand.
 
 [AzerothQuest](https://github.com/Tntdruid/AzerothQuest) uses it for its dungeon arrow (`/aq dungeon`):
-inside a dungeon or raid an arrow points at the next boss still alive, in encounter order.
+inside a dungeon or raid an arrow points at the next boss still alive, in encounter order, and follows the
+walking path there (`PATH`) instead of the straight line through walls.
 
 ## Install
 
@@ -56,17 +57,23 @@ SendAddonMessage("AQCOORD", "POS 250", "WHISPER", UnitName("player"))
 
 | Addon sends | Server answers |
 | --- | --- |
-| `HELLO` | `HELLO <protocol> POS,WHERE,BOSSES[,MAPS]` (MAPS: dungeon maps loaded) |
+| `HELLO` | `HELLO <protocol> POS,WHERE,BOSSES,PATH,FIND[,MAPS]` (MAPS: dungeon maps loaded) |
 | `POS <ms>` | `POS` lines every `<ms>` (at least `Coordinates.MinInterval`) while in a dungeon or raid, only when the player moved or turned. `POS 0` stops. |
 | `POS <ms> ALL` | The same, everywhere. |
 | `WHERE` | One `POS` line now. |
 | `BOSSES` | One `BOSS` line per encounter (with dungeon maps also a `BOSSMAP` line), then `BOSSEND`. |
+| `PATH <x> <y> [z]` | The walking path from the player to that point, from the server's mmaps as its creatures find their way: one `PATHPT` line per corner, then `PATHEND`. Without a z the point is put on the ground near the player's height. |
+| `FIND <name>` | Where the creature or object of that name nearest the player stands on the player's map, from the server's spawns: `FOUND <x> <y> <z> <name>`, or `NOTFOUND <name>`. A guide names its destinations (a quest giver, an object); this places them inside an instance. |
 
 ```
 POS <map> <zone> <area> <x> <y> <z> <facing> <instance 0/1> <mapX|-> <mapY|-> <worldMapAreaId|-> <floor|->
 BOSS <encounterIndex> <state> <entry> <x|-> <y|-> <z|-> <name>
 BOSSMAP <encounterIndex> <worldMapAreaId> <floor> <mapX> <mapY> <exact 0/1>
 BOSSEND <map> <difficulty> <count>
+PATHPT <index> <x> <y> <z>
+PATHEND <count> <ok|partial|none>
+FOUND <x> <y> <z> <name>
+NOTFOUND <name>
 ```
 
 - `x y z` are world coordinates in yards, `facing` is in radians (the same as `GetPlayerFacing()`).

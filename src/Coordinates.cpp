@@ -9,12 +9,17 @@
  *     POS <ms> [ALL]     -> stream POS lines every <ms> while in a dungeon or raid (ALL: everywhere); 0 stops
  *     WHERE              -> one POS line now
  *     BOSSES             -> BOSS lines for the current instance, then BOSSEND
+ *     PATH <x> <y> <z|-> -> the walking path from the player to that point (mmaps), as PATHPT lines and PATHEND
+ *     FIND <name>        -> where the creature or object of that name nearest the player stands on its map
  *
  *   server -> addon  (CHAT_MSG_ADDON, prefix "AQCOORD", whispered from the player to themself)
  *     POS <map> <zone> <area> <x> <y> <z> <facing> <instance 0/1> <mapX|-> <mapY|-> <worldMapAreaId|-> <floor|->
  *     BOSS <encounterIndex> <state 0 open/1 done/2 friendly to you> <entry> <x|-> <y|-> <z|-> <name>
  *     BOSSMAP <encounterIndex> <worldMapAreaId> <floor> <mapX> <mapY> <exact 0/1>   (dungeon maps loaded)
  *     BOSSEND <map> <difficulty> <count>
+ *     PATHPT <index> <x> <y> <z>     the corners of the path, from the player to the point
+ *     PATHEND <count> <ok|partial|none>
+ *     FOUND <x> <y> <z> <name> / NOTFOUND <name>
  *
  * x/y/z are world coordinates (yards). mapX/mapY are 0-100 map coordinates, the same numbers
  * GetPlayerMapPosition gives * 100: the zone map, or inside an instance the floor of its dungeon map when
@@ -32,6 +37,7 @@
 #include "Map.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
+#include "PathGenerator.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "World.h"
@@ -40,6 +46,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -715,6 +722,110 @@ namespace
             std::to_string(bosses.size()));
     }
 
+    // ---- paths ----
+    //
+    // The arrow inside an instance pointed straight at the boss, through walls and floors. The server finds the way
+    // as its creatures do (mmaps) and sends the path's corners; the addon follows them one by one and asks again when
+    // the player leaves the path. Without a z the point is put on the ground near the player's height.
+
+    constexpr uint32 MAX_PATH_POINTS = 60;
+    constexpr float PATH_POINT_SPACING = 3.0f;   // corners nearer each other than this are one
+
+    void SendPath(Player* player, float x, float y, float z, bool hasZ)
+    {
+        if (!hasZ)
+        {
+            float ground = player->GetMap()->GetHeight(player->GetPhaseMask(), x, y, player->GetPositionZ() + 5.0f, true, 50.0f);
+            z = ground > INVALID_HEIGHT ? ground : player->GetPositionZ();
+        }
+
+        PathGenerator path(player);
+        path.SetUseStraightPath(true);
+        path.CalculatePath(x, y, z, false);
+        PathType type = path.GetPathType();
+        Movement::PointsArray const& points = path.GetPath();
+
+        uint32 sent = 0;
+        float lastX = player->GetPositionX(), lastY = player->GetPositionY(), lastZ = player->GetPositionZ();
+        for (size_t index = 0; index < points.size() && sent < MAX_PATH_POINTS; ++index)
+        {
+            G3D::Vector3 const& point = points[index];
+            bool last = index + 1 == points.size();
+            float dx = point.x - lastX, dy = point.y - lastY, dz = point.z - lastZ;
+            if (!last && dx * dx + dy * dy + dz * dz < PATH_POINT_SPACING * PATH_POINT_SPACING)
+                continue;
+            SendAddon(player, "PATHPT " + std::to_string(sent) + ' ' + Fixed(point.x, 1) + ' ' + Fixed(point.y, 1) +
+                ' ' + Fixed(point.z, 1));
+            lastX = point.x;
+            lastY = point.y;
+            lastZ = point.z;
+            ++sent;
+        }
+
+        char const* result = (type & PATHFIND_NOPATH) || sent == 0 ? "none"
+            : (type & (PATHFIND_INCOMPLETE | PATHFIND_SHORT | PATHFIND_SHORTCUT | PATHFIND_NOT_USING_PATH)) ? "partial"
+            : "ok";
+        SendAddon(player, "PATHEND " + std::to_string(sent) + ' ' + result);
+    }
+
+    // ---- finding a creature or object by name ----
+    //
+    // A guide names what to go to (Marshal Windsor, the Core Fragment), not where it stands inside an instance. The
+    // nearest spawn of that name on the player's map, creature or object, from the server's spawn data.
+
+    std::string Lowered(std::string text)
+    {
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+        return text;
+    }
+
+    void SendFind(Player* player, std::string const& name)
+    {
+        std::string wanted = Lowered(name);
+        uint32 mapId = player->GetMapId();
+        float bestDistance = -1.0f, bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f;
+        auto consider = [&](SpawnData const& data)
+        {
+            float dx = data.posX - player->GetPositionX(), dy = data.posY - player->GetPositionY();
+            float distance = dx * dx + dy * dy;
+            if (bestDistance < 0.0f || distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestX = data.posX;
+                bestY = data.posY;
+                bestZ = data.posZ;
+            }
+        };
+
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+        {
+            if (data.mapid != mapId)
+                continue;
+            for (uint32 id : { data.id, data.id2, data.id3 })
+            {
+                CreatureTemplate const* creature = id ? sObjectMgr->GetCreatureTemplate(id) : nullptr;
+                if (creature && Lowered(creature->Name) == wanted)
+                {
+                    consider(data);
+                    break;
+                }
+            }
+        }
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllGOData())
+        {
+            if (data.mapid != mapId)
+                continue;
+            GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(data.id);
+            if (object && Lowered(object->name) == wanted)
+                consider(data);
+        }
+
+        if (bestDistance < 0.0f)
+            SendAddon(player, "NOTFOUND " + name);
+        else
+            SendAddon(player, "FOUND " + Fixed(bestX, 1) + ' ' + Fixed(bestY, 1) + ' ' + Fixed(bestZ, 1) + ' ' + name);
+    }
+
     void HandleAddonMessage(Player* player, std::string const& body)
     {
         std::istringstream in(body);
@@ -723,7 +834,7 @@ namespace
 
         if (command == "HELLO")
         {
-            SendAddon(player, "HELLO " + std::to_string(PROTOCOL_VERSION) + " POS,WHERE,BOSSES" +
+            SendAddon(player, "HELLO " + std::to_string(PROTOCOL_VERSION) + " POS,WHERE,BOSSES,PATH,FIND" +
                 (DungeonMapsLoaded() ? ",MAPS" : ""));
         }
         else if (command == "POS")
@@ -745,6 +856,32 @@ namespace
         else if (command == "BOSSES")
         {
             SendBosses(player);
+        }
+        else if (command == "FIND")
+        {
+            std::string name;
+            std::getline(in, name);
+            size_t start = name.find_first_not_of(' ');
+            if (start == std::string::npos)
+                SendAddon(player, "ERR FIND needs <name>");
+            else
+                SendFind(player, name.substr(start));
+        }
+        else if (command == "PATH")
+        {
+            std::string xs, ys, zs;
+            in >> xs >> ys >> zs;
+            char* end = nullptr;
+            float x = std::strtof(xs.c_str(), &end);
+            bool okX = !xs.empty() && end && *end == '\0';
+            float y = std::strtof(ys.c_str(), &end);
+            bool okY = !ys.empty() && end && *end == '\0';
+            float z = std::strtof(zs.c_str(), &end);
+            bool hasZ = !zs.empty() && zs != "-" && end && *end == '\0';
+            if (okX && okY)
+                SendPath(player, x, y, z, hasZ);
+            else
+                SendAddon(player, "ERR PATH needs <x> <y> [z]");
         }
         else
         {
