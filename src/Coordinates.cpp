@@ -11,6 +11,9 @@
  *     BOSSES             -> BOSS lines for the current instance, then BOSSEND
  *     PATH <x> <y> <z|-> -> the walking path from the player to that point (mmaps), as PATHPT lines and PATHEND
  *     FIND <name>        -> where the creature or object of that name nearest the player stands on its map
+ *     PATHMAP <id>;<fromZone|->;<fromMapX|->;<fromMapY|->;<toZone>;<toMapX>;<toMapY>
+ *                        -> the walking path between two points on zone maps (from: the player when -), as MAPPT lines
+ *                           and MAPEND, for drawing a route on the world map along the roads
  *
  *   server -> addon  (CHAT_MSG_ADDON, prefix "AQCOORD", whispered from the player to themself)
  *     POS <map> <zone> <area> <x> <y> <z> <facing> <instance 0/1> <mapX|-> <mapY|-> <worldMapAreaId|-> <floor|->
@@ -20,6 +23,8 @@
  *     PATHPT <index> <x> <y> <z>     the corners of the path, from the player to the point
  *     PATHEND <count> <ok|partial|none>
  *     FOUND <x> <y> <z> <name> / NOTFOUND <name>
+ *     MAPPT <id> <index> <mapX> <mapY> <zone>   a corner of a PATHMAP path on its zone's map
+ *     MAPEND <id> <count> <ok|partial|none>
  *
  * x/y/z are world coordinates (yards). mapX/mapY are 0-100 map coordinates, the same numbers
  * GetPlayerMapPosition gives * 100: the zone map, or inside an instance the floor of its dungeon map when
@@ -826,6 +831,109 @@ namespace
             SendAddon(player, "FOUND " + Fixed(bestX, 1) + ' ' + Fixed(bestY, 1) + ' ' + Fixed(bestZ, 1) + ' ' + name);
     }
 
+    // ---- paths between points on zone maps ----
+    //
+    // A route on the world map went in straight lines from stop to stop, over the mountains around Redridge. Its legs
+    // are given as the guide gives places, 0-100 coordinates on a zone's map, and answered on the same maps.
+    // The server has navmesh tiles only for grids already loaded (around players); no grid is loaded for this. A path
+    // whose end lies further away ends at the last loaded grid on the way ("partial"); the addon draws the rest straight.
+
+    constexpr float REACH_STEP = 40.0f;          // yards between the points tried on the way to an end not loaded
+
+    // A point on a zone's map in world coordinates, when the zone is on the player's map and has a world map.
+    bool WorldPositionOfMapPoint(Player* player, std::string const& zoneName, float mapX, float mapY, float& x, float& y)
+    {
+        std::string wanted = Lowered(zoneName);
+        for (uint32 areaId = 0; areaId < sAreaTableStore.GetNumRows(); ++areaId)
+        {
+            AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId);
+            if (!area || area->zone != 0 || area->mapid != player->GetMapId() || Lowered(AreaName(areaId)) != wanted)
+                continue;
+            // Zone2MapCoordinates leaves the numbers as they were when the zone has no world map.
+            x = mapX;
+            y = mapY;
+            Zone2MapCoordinates(x, y, areaId);
+            return x != mapX || y != mapY;
+        }
+        return false;
+    }
+
+    // The ground at a point whose grid is loaded; false otherwise (its height would load the grid).
+    bool GroundAt(Player* player, float x, float y, float& z)
+    {
+        Map* map = player->GetMap();
+        if (!map->IsGridCreated(x, y))
+            return false;
+        float terrain = map->GetGridHeight(x, y);
+        float ground = map->GetHeight(player->GetPhaseMask(), x, y, terrain + 5.0f, true, 50.0f);
+        z = ground > INVALID_HEIGHT ? ground : terrain;
+        return z > INVALID_HEIGHT;
+    }
+
+    void SendMapPath(Player* player, std::string const& id, std::vector<std::string> const& fields)
+    {
+        auto none = [&]() { SendAddon(player, "MAPEND " + id + " 0 none"); };
+        float fromX = player->GetPositionX(), fromY = player->GetPositionY(), fromZ = player->GetPositionZ();
+        if (fields[1] != "-")
+        {
+            if (!WorldPositionOfMapPoint(player, fields[1], float(std::atof(fields[2].c_str())),
+                    float(std::atof(fields[3].c_str())), fromX, fromY) || !GroundAt(player, fromX, fromY, fromZ))
+                return none();
+        }
+        float toX = 0.0f, toY = 0.0f, toZ = 0.0f;
+        if (!WorldPositionOfMapPoint(player, fields[4], float(std::atof(fields[5].c_str())),
+                float(std::atof(fields[6].c_str())), toX, toY))
+            return none();
+
+        // The farthest point toward the end that lies on a loaded grid.
+        float dx = toX - fromX, dy = toY - fromY;
+        uint32 steps = std::max<uint32>(1, uint32(std::sqrt(dx * dx + dy * dy) / REACH_STEP));
+        bool whole = false;
+        for (uint32 step = steps; ; --step)
+        {
+            float x = fromX + dx * step / steps, y = fromY + dy * step / steps;
+            if (GroundAt(player, x, y, toZ))
+            {
+                whole = step == steps;
+                toX = x;
+                toY = y;
+                break;
+            }
+            if (step == 0)
+                return none();
+        }
+
+        PathGenerator path(player);
+        path.SetUseStraightPath(true);
+        path.CalculatePath(fromX, fromY, fromZ, toX, toY, toZ, false);
+        PathType type = path.GetPathType();
+        Movement::PointsArray const& points = path.GetPath();
+        if ((type & PATHFIND_NOPATH) || points.empty())
+            return none();
+
+        uint32 sent = 0;
+        float lastX = 0.0f, lastY = 0.0f;
+        for (size_t index = 0; index < points.size() && sent < MAX_PATH_POINTS; ++index)
+        {
+            G3D::Vector3 const& point = points[index];
+            bool last = index + 1 == points.size();
+            float stepX = point.x - lastX, stepY = point.y - lastY;
+            if (sent > 0 && !last && stepX * stepX + stepY * stepY < PATH_POINT_SPACING * PATH_POINT_SPACING)
+                continue;
+            uint32 zoneId = player->GetMap()->GetZoneId(player->GetPhaseMask(), point.x, point.y, point.z);
+            float mapX = 0.0f, mapY = 0.0f;
+            if (!ZoneMapPosition(zoneId, point.x, point.y, mapX, mapY))
+                continue;
+            SendAddon(player, "MAPPT " + id + ' ' + std::to_string(sent) + ' ' + Fixed(mapX, 2) + ' ' + Fixed(mapY, 2) +
+                ' ' + AreaName(zoneId));
+            lastX = point.x;
+            lastY = point.y;
+            ++sent;
+        }
+        bool partial = !whole || (type & (PATHFIND_INCOMPLETE | PATHFIND_SHORT | PATHFIND_SHORTCUT | PATHFIND_NOT_USING_PATH));
+        SendAddon(player, "MAPEND " + id + ' ' + std::to_string(sent) + ' ' + (sent == 0 ? "none" : partial ? "partial" : "ok"));
+    }
+
     void HandleAddonMessage(Player* player, std::string const& body)
     {
         std::istringstream in(body);
@@ -834,7 +942,7 @@ namespace
 
         if (command == "HELLO")
         {
-            SendAddon(player, "HELLO " + std::to_string(PROTOCOL_VERSION) + " POS,WHERE,BOSSES,PATH,FIND" +
+            SendAddon(player, "HELLO " + std::to_string(PROTOCOL_VERSION) + " POS,WHERE,BOSSES,PATH,FIND,PATHMAP" +
                 (DungeonMapsLoaded() ? ",MAPS" : ""));
         }
         else if (command == "POS")
@@ -856,6 +964,21 @@ namespace
         else if (command == "BOSSES")
         {
             SendBosses(player);
+        }
+        else if (command == "PATHMAP")
+        {
+            // <id>;<fromZone|->;<fromMapX|->;<fromMapY|->;<toZone>;<toMapX>;<toMapY>: zone names have spaces, not ';'.
+            std::string rest;
+            std::getline(in, rest);
+            size_t start = rest.find_first_not_of(' ');
+            std::vector<std::string> fields;
+            std::istringstream parts(start == std::string::npos ? std::string() : rest.substr(start));
+            for (std::string field; std::getline(parts, field, ';');)
+                fields.push_back(field);
+            if (fields.size() != 7 || fields[0].empty() || fields[0].find(' ') != std::string::npos)
+                SendAddon(player, "ERR PATHMAP needs <id>;<fromZone|->;<fromMapX|->;<fromMapY|->;<toZone>;<toMapX>;<toMapY>");
+            else
+                SendMapPath(player, fields[0], fields);
         }
         else if (command == "FIND")
         {

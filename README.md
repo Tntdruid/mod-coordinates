@@ -10,7 +10,8 @@ module hands that position to the addon, along with where the bosses of the inst
 
 [AzerothQuest](https://github.com/Tntdruid/AzerothQuest) uses it for its dungeon arrow (`/aq dungeon`):
 inside a dungeon or raid an arrow points at the next boss still alive, in encounter order, and follows the
-walking path there (`PATH`) instead of the straight line through walls.
+walking path there (`PATH`) instead of the straight line through walls. Outdoors the planned route on its
+world map follows the roads from stop to stop (`PATHMAP`) instead of straight lines over the mountains.
 
 ## Install
 
@@ -57,12 +58,13 @@ SendAddonMessage("AQCOORD", "POS 250", "WHISPER", UnitName("player"))
 
 | Addon sends | Server answers |
 | --- | --- |
-| `HELLO` | `HELLO <protocol> POS,WHERE,BOSSES,PATH,FIND[,MAPS]` (MAPS: dungeon maps loaded) |
+| `HELLO` | `HELLO <protocol> POS,WHERE,BOSSES,PATH,FIND,PATHMAP[,MAPS]` (MAPS: dungeon maps loaded) |
 | `POS <ms>` | `POS` lines every `<ms>` (at least `Coordinates.MinInterval`) while in a dungeon or raid, only when the player moved or turned. `POS 0` stops. |
 | `POS <ms> ALL` | The same, everywhere. |
 | `WHERE` | One `POS` line now. |
 | `BOSSES` | One `BOSS` line per encounter (with dungeon maps also a `BOSSMAP` line), then `BOSSEND`. |
 | `PATH <x> <y> [z]` | The walking path from the player to that point, from the server's mmaps as its creatures find their way: one `PATHPT` line per corner, then `PATHEND`. Without a z the point is put on the ground near the player's height. |
+| `PATHMAP <id>;<fromZone>;<fromMapX>;<fromMapY>;<toZone>;<toMapX>;<toMapY>` | The walking path between two points given as 0-100 coordinates on zone maps, as a guide names its places (`PATHMAP 2;-;-;-;Redridge Mountains;31.5;57.2`; `-` for the from point is the player). Answered on the zone maps too: `MAPPT` per corner, then `MAPEND`. Navmesh is there only for grids already loaded around players, and none is loaded for this: a path to a point further away ends at the last loaded grid on the way, `partial`. |
 | `FIND <name>` | Where the creature or object of that name nearest the player stands on the player's map, from the server's spawns: `FOUND <x> <y> <z> <name>`, or `NOTFOUND <name>`. A guide names its destinations (a quest giver, an object); this places them inside an instance. |
 
 ```
@@ -72,6 +74,8 @@ BOSSMAP <encounterIndex> <worldMapAreaId> <floor> <mapX> <mapY> <exact 0/1>
 BOSSEND <map> <difficulty> <count>
 PATHPT <index> <x> <y> <z>
 PATHEND <count> <ok|partial|none>
+MAPPT <id> <index> <mapX> <mapY> <zone>
+MAPEND <id> <count> <ok|partial|none>
 FOUND <x> <y> <z> <name>
 NOTFOUND <name>
 ```
